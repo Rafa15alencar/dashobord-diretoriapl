@@ -1,6 +1,7 @@
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from time import time_ns
 from urllib.parse import urlencode
 
 import pandas as pd
@@ -74,7 +75,9 @@ def parse_number(value: object) -> float:
 
 
 def read_sheet(sheet_name: str) -> pd.DataFrame:
-    query = urlencode({"tqx": "out:csv", "sheet": sheet_name})
+    query = urlencode(
+        {"tqx": "out:csv", "sheet": sheet_name, "cache_bust": time_ns()}
+    )
     response = requests.get(
         f"{SHEETS_CSV_URL}{query}",
         timeout=30,
@@ -101,7 +104,7 @@ def read_sheet(sheet_name: str) -> pd.DataFrame:
         ) from error
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=30, show_spinner=False)
 def load_google_data() -> tuple[pd.DataFrame, pd.DataFrame, str]:
     result = read_sheet("RESULTADO")
     if result.shape[0] < 11 or result.shape[1] < 9:
@@ -184,7 +187,7 @@ def load_google_data() -> tuple[pd.DataFrame, pd.DataFrame, str]:
             )
 
     contracts_df = pd.DataFrame(contract_rows, columns=CONTRACT_COLUMNS)
-    fetched_at = datetime.now().astimezone().strftime("%d/%m/%Y %H:%M:%S")
+    fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
     return summary_df, contracts_df, fetched_at
 
 
@@ -204,7 +207,7 @@ with period_column:
 with refresh_column:
     refresh = st.button("Atualizar Dados", type="primary", width="stretch")
 if refresh:
-    load_google_data.clear()
+    st.cache_data.clear()
     st.rerun()
 
 try:
@@ -222,7 +225,10 @@ summary["MES"] = pd.Categorical(
     summary["MES"], categories=MONTH_ORDER, ordered=True
 )
 summary = summary.sort_values("MES")
-st.caption(f"Fonte: Google Sheets • Atualizado em {fetched_at}")
+st.caption(
+    f"Fonte: Google Sheets • Última sincronização: {fetched_at} "
+    "(horário local, com fuso)"
+)
 
 if selected_period == "Total Geral":
     period_summary = summary.copy()
