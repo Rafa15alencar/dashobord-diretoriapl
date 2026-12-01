@@ -2,7 +2,6 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from time import time_ns
-from urllib.parse import urlencode
 
 import pandas as pd
 import plotly.express as px
@@ -16,8 +15,12 @@ BRAND_NAVY = "#173247"
 BRAND_GOLD = "#A58D51"
 BRAND_PALETTE = [BRAND_GOLD, BRAND_NAVY, "#C6B783", "#7C6A43", "#526A78"]
 SHEET_ID = "1raJj7FIbFLnlueNpM3xCurOvo6dXW9aAHEIPqrsOjY0"
-SHEETS_CSV_URL = (
-    f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/gviz/tq?"
+SOURCE_SHEET_URL = (
+    f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
+    "?gid=285380855#gid=285380855"
+)
+SHEETS_XLSX_URL = (
+    f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export"
 )
 MONTH_SHEETS = {
     "SETEMBRO": "PROPOSTAS SETEMBRO",
@@ -74,46 +77,89 @@ def parse_number(value: object) -> float:
         raise ValueError(f"Valor numérico inválido recebido da planilha: {value!r}") from error
 
 
-def read_sheet(sheet_name: str) -> pd.DataFrame:
-    query = urlencode(
-        {"tqx": "out:csv", "sheet": sheet_name, "cache_bust": time_ns()}
-    )
+def read_google_workbook() -> dict[str, pd.DataFrame]:
     response = requests.get(
-        f"{SHEETS_CSV_URL}{query}",
-        timeout=30,
+        SHEETS_XLSX_URL,
+        params={"format": "xlsx", "cache_bust": time_ns()},
+        timeout=45,
     )
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as error:
+        raise requests.HTTPError(
+            f"{error}\nResposta do Google Sheets: {response.text}",
+            response=response,
+        ) from error
 
-    content_type = response.headers.get("Content-Type", "")
-    if "text/csv" not in content_type.lower():
+    if not response.content.startswith(b"PK"):
         raise ValueError(
-            "O Google Sheets não retornou CSV. Confirme se a planilha está "
-            "compartilhada com acesso de leitor para qualquer pessoa com o link."
+            "A exportação do Google Sheets não retornou um arquivo XLSX válido. "
+            f"Content-Type recebido: {response.headers.get('Content-Type', '')!r}. "
+            f"Resposta completa: {response.text}"
         )
 
     try:
-        return pd.read_csv(
+        return pd.read_excel(
             BytesIO(response.content),
+            sheet_name=None,
             header=None,
             dtype=str,
             keep_default_na=False,
+            engine="openpyxl",
         )
-    except pd.errors.ParserError as error:
+    except Exception as error:
         raise ValueError(
-            f"Não foi possível interpretar a aba {sheet_name!r} como CSV."
+            f"Falha ao interpretar o XLSX exportado pelo Google Sheets: "
+            f"{type(error).__name__}: {error}"
         ) from error
 
 
+def find_row(
+    sheet: pd.DataFrame, expected_cells: dict[int, str], sheet_name: str
+) -> int:
+    for row_index, row in sheet.iterrows():
+        if all(
+            len(row) > column_index
+            and str(row.iloc[column_index]).strip().casefold()
+            == expected_value.casefold()
+            for column_index, expected_value in expected_cells.items()
+        ):
+            return int(row_index)
+    raise ValueError(
+        f"Não foi possível localizar os cabeçalhos {expected_cells!r} "
+        f"na aba {sheet_name!r}."
+    )
+
+
 @st.cache_data(ttl=30, show_spinner=False)
-def load_google_data() -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    result = read_sheet("RESULTADO")
-    if result.shape[0] < 11 or result.shape[1] < 9:
+def load_google_data() -> tuple[pd.DataFrame, pd.DataFrame, str, pd.DataFrame]:
+    workbook = read_google_workbook()
+    required_sheets = {"RESULTADO", *MONTH_SHEETS.values()}
+    missing_sheets = required_sheets.difference(workbook)
+    if missing_sheets:
         raise ValueError(
-            "A aba RESULTADO não contém a estrutura esperada para o painel."
+            f"Abas obrigatórias ausentes no XLSX do Google Sheets: "
+            f"{', '.join(sorted(missing_sheets))}. "
+            f"Abas recebidas: {', '.join(workbook)}."
         )
 
-    summary_rows = result.iloc[1:5]
-    target_rows = result.iloc[7:11]
+    result = workbook["RESULTADO"]
+    summary_header = find_row(
+        result,
+        {0: "MÊS", 1: "LEADS RECEBIDOS"},
+        "RESULTADO",
+    )
+    target_header = find_row(
+        result,
+        {0: "MÊS", 5: "MÊS", 6: "META"},
+        "RESULTADO",
+    )
+    summary_rows = result.iloc[
+        summary_header + 1 : summary_header + 1 + len(MONTH_ORDER)
+    ]
+    target_rows = result.iloc[
+        target_header + 1 : target_header + 1 + len(MONTH_ORDER)
+    ]
     summary = {}
     for _, row in summary_rows.iterrows():
         month = row.iloc[0].strip().upper()
@@ -157,7 +203,7 @@ def load_google_data() -> tuple[pd.DataFrame, pd.DataFrame, str]:
 
     contract_rows = []
     for month, sheet_name in MONTH_SHEETS.items():
-        sheet = read_sheet(sheet_name)
+        sheet = workbook[sheet_name]
         if sheet.shape[0] <= 8 or sheet.shape[1] <= 23:
             continue
 
@@ -188,7 +234,13 @@ def load_google_data() -> tuple[pd.DataFrame, pd.DataFrame, str]:
 
     contracts_df = pd.DataFrame(contract_rows, columns=CONTRACT_COLUMNS)
     fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    return summary_df, contracts_df, fetched_at
+    sheet_stats = pd.DataFrame(
+        [
+            {"Aba": sheet_name, "Linhas lidas": len(sheet)}
+            for sheet_name, sheet in workbook.items()
+        ]
+    )
+    return summary_df, contracts_df, fetched_at, sheet_stats
 
 
 logo_column, title_column, period_column, refresh_column = st.columns(
@@ -212,14 +264,19 @@ if refresh:
 
 try:
     with st.spinner("Carregando dados atualizados do Google Sheets..."):
-        summary, contracts, fetched_at = load_google_data()
-except (requests.RequestException, ValueError) as error:
+        summary, contracts, fetched_at, sheet_stats = load_google_data()
+except Exception as error:
     st.error(
-        "Não foi possível carregar os dados do Google Sheets. Verifique a conexão "
-        "e se a planilha está compartilhada como leitor para qualquer pessoa com "
-        f"o link. Detalhes: {error}"
+        f"Erro completo ao sincronizar com o Google Sheets "
+        f"({type(error).__name__}): {error}"
     )
     st.stop()
+
+st.sidebar.subheader("Origem e sincronização")
+st.sidebar.markdown(f"[Abrir planilha do Google Sheets]({SOURCE_SHEET_URL})")
+st.sidebar.metric("Abas lidas", len(sheet_stats))
+st.sidebar.dataframe(sheet_stats, width="stretch", hide_index=True)
+st.sidebar.caption(f"Última sincronização: {fetched_at}")
 
 summary["MES"] = pd.Categorical(
     summary["MES"], categories=MONTH_ORDER, ordered=True
