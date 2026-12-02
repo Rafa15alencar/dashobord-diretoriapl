@@ -727,22 +727,18 @@ period_entries = float(period_contracts["ENTRADA"].sum())
 period_target = float(period_summary["META"].sum())
 period_conversion = period_contract_count / period_leads if period_leads else 0.0
 period_target_progress = period_entries / period_target if period_target else 0.0
-
-# Recorrência gerada pelos contratos fechados dentro do período selecionado
-generated_recurrence = round(max(period_value - period_entries, 0.0), 2)
-
 if selected_period == "Total Geral":
-    # Soma de todas as parcelas geradas em todos os meses
-    expected_recurrence = round(
-        float(metadata["forecast_installments"]["VALOR"].sum()),
+    next_month = metadata["first_future_month"]
+    recurrence_value = round(
+        float(
+            metadata["forecast_installments"].loc[
+                metadata["forecast_installments"]["MES"] >= next_month, "VALOR"
+            ].sum()
+        ),
         2,
     )
-    recurrence_note = "Total de parcelas geradas em todos os meses"
+    recurrence_note = "Parcelas previstas a partir do próximo mês"
 else:
-    # Parcelas previstas para cair neste mês (vindas de contratos anteriores)
-    expected_recurrence = round(float(selected_due_installments["VALOR"].sum()), 2)
-    recurrence_note = f"Parcelas previstas em {selected_period}"
-
     recurrence_value = round(float(selected_due_installments["VALOR"].sum()), 2)
     recurrence_note = f"Parcelas previstas em {selected_period}"
 
