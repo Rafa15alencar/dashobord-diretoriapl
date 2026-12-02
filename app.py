@@ -435,10 +435,12 @@ def build_forecast(
             installment_rows.append(
                 {
                     "MES": month_key(year, month),
+                    "MES_FECHAMENTO": month_key_from_date(close_date),
                     "CLIENTE": contract["CLIENTE"],
                     "ABA_ORIGEM": contract["ABA_ORIGEM"],
                     "LINHA_ORIGEM": contract["LINHA_ORIGEM"],
                     "NUMERO_PARCELA": installment_number,
+                    "TOTAL_PARCELAS": int(count),
                     "VALOR": amount,
                 }
             )
@@ -447,10 +449,12 @@ def build_forecast(
         installment_rows,
         columns=[
             "MES",
+            "MES_FECHAMENTO",
             "CLIENTE",
             "ABA_ORIGEM",
             "LINHA_ORIGEM",
             "NUMERO_PARCELA",
+            "TOTAL_PARCELAS",
             "VALOR",
         ],
     )
@@ -685,12 +689,18 @@ if selected_period == "Total Geral":
     period_summary = summary.copy()
     period_contracts = contracts.copy()
     forecast_view = cash_forecast.copy()
+    selected_due_installments = pd.DataFrame(
+        columns=metadata["forecast_installments"].columns
+    )
 else:
     selected_month = next(
         key for key, label in month_labels.items() if label == selected_period
     )
     period_summary = summary[summary["MES"] == selected_month].copy()
     period_contracts = contracts[contracts["MES"] == selected_month].copy()
+    selected_due_installments = metadata["forecast_installments"].loc[
+        metadata["forecast_installments"]["MES"] == selected_month
+    ].copy()
     forecast_view = pd.DataFrame(
         [
             {
@@ -701,14 +711,7 @@ else:
                     ].sum()
                 ),
                 "PARCELAS_PREVISTAS": round(
-                    float(
-                        metadata["forecast_installments"].loc[
-                            metadata["forecast_installments"]["MES"]
-                            == selected_month,
-                            "VALOR",
-                        ].sum()
-                    ),
-                    2,
+                    float(selected_due_installments["VALOR"].sum()), 2
                 ),
             }
         ]
@@ -736,7 +739,7 @@ if selected_period == "Total Geral":
     )
     recurrence_note = "Parcelas previstas a partir do próximo mês"
 else:
-    recurrence_value = float(forecast_view["PARCELAS_PREVISTAS"].sum())
+    recurrence_value = round(float(selected_due_installments["VALOR"].sum()), 2)
     recurrence_note = f"Parcelas previstas em {selected_period}"
 
 cards = st.columns(6)
@@ -758,6 +761,42 @@ cards[5].metric(
     f"R$ {recurrence_value:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
     help=recurrence_note,
 )
+
+if selected_period != "Total Geral":
+    st.subheader("Parcelas que vencem no mês selecionado")
+    if selected_due_installments.empty:
+        st.info("Não há parcelas previstas para vencer neste mês.")
+    else:
+        due_display = selected_due_installments[
+            [
+                "CLIENTE",
+                "MES_FECHAMENTO",
+                "NUMERO_PARCELA",
+                "TOTAL_PARCELAS",
+                "VALOR",
+            ]
+        ].copy()
+        due_display["MES_FECHAMENTO"] = due_display["MES_FECHAMENTO"].map(
+            lambda key: month_label(key, include_year)
+        )
+        due_display["PARCELA"] = due_display.apply(
+            lambda row: (
+                f"{int(row['NUMERO_PARCELA'])}/{int(row['TOTAL_PARCELAS'])}"
+            ),
+            axis=1,
+        )
+        due_display["VALOR"] = due_display["VALOR"].map(format_money)
+        due_display = due_display[
+            ["CLIENTE", "MES_FECHAMENTO", "PARCELA", "VALOR"]
+        ].rename(
+            columns={
+                "CLIENTE": "Nome do Cliente",
+                "MES_FECHAMENTO": "Mês de Fechamento",
+                "PARCELA": "Número da Parcela",
+                "VALOR": "Valor da Parcela",
+            }
+        )
+        st.dataframe(due_display, width="stretch", hide_index=True)
 
 st.divider()
 left, right = st.columns(2)
