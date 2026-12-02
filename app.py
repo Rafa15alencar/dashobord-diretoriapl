@@ -55,7 +55,12 @@ CONTRACT_COLUMNS = [
     "VALOR_PARCELA",
     "ENTRADA_PAGA",
 ]
-FORECAST_COLUMNS = ["MES", "ENTRADAS_NOVAS", "PARCELAS_PREVISTAS", "TOTAL_PREVISTO"]
+FORECAST_COLUMNS = [
+    "MES",
+    "ENTRADAS_NOVAS",
+    "PARCELAS_PREVISTAS",
+    "TOTAL_PREVISTO",
+]
 
 st.set_page_config(
     page_title="Paulo Lopes Advogados | Painel Comercial",
@@ -528,7 +533,12 @@ def load_google_data():
 
     valid_contracts = contracts[contracts["MES"] != ""]
     detail_months = set(valid_contracts["MES"])
-    all_months = sorted(set(summary_source) | detail_months)
+    sheet_months = {
+        month_key(*month_data)
+        for sheet_name in response_workbook
+        if (month_data := month_from_name(sheet_name, default_year)) is not None
+    }
+    all_months = sorted(set(summary_source) | detail_months | sheet_months)
     summary_rows = []
     for month in all_months:
         monthly = valid_contracts[valid_contracts["MES"] == month]
@@ -563,8 +573,22 @@ def load_google_data():
         if not installments.empty
         else pd.Series(dtype=float)
     )
-    summary_df["RECORRENCIA"] = (
+    generated_mask = (
+        contracts["MES"].ne("")
+        & contracts["QTDE_PARCELAS"].gt(0)
+        & contracts["QTDE_PARCELAS"].map(float.is_integer)
+        & contracts["VALOR_PARCELA"].gt(0)
+    )
+    generated_totals = (
+        contracts.loc[generated_mask]
+        .groupby("MES")["VALOR_PARCELA"]
+        .sum()
+    )
+    summary_df["RECORRENCIA_PREVISTA"] = (
         summary_df["MES"].map(installment_totals).fillna(0.0)
+    )
+    summary_df["RECORRENCIA_GERADA"] = (
+        summary_df["MES"].map(generated_totals).fillna(0.0)
     )
     result_count = sum(
         float(item.get("RESUMO_CONTRATOS", 0.0))
@@ -613,6 +637,9 @@ def load_google_data():
         "all_months": all_months,
         "first_future_month": first_future_month,
         "forecast_installments": installments,
+        "generated_recurrence_total": float(
+            contracts.loc[generated_mask, "VALOR_PARCELA"].sum()
+        ),
     }
     return summary_df, contracts, forecast, fetched_at, sheet_stats, metadata
 
@@ -727,22 +754,28 @@ period_entries = float(period_contracts["ENTRADA"].sum())
 period_target = float(period_summary["META"].sum())
 period_conversion = period_contract_count / period_leads if period_leads else 0.0
 period_target_progress = period_entries / period_target if period_target else 0.0
-if selected_period == "Total Geral":
-    next_month = metadata["first_future_month"]
-    recurrence_value = round(
-        float(
-            metadata["forecast_installments"].loc[
-                metadata["forecast_installments"]["MES"] >= next_month, "VALOR"
-            ].sum()
-        ),
-        2,
-    )
-    recurrence_note = "Parcelas previstas a partir do próximo mês"
-else:
-    recurrence_value = round(float(selected_due_installments["VALOR"].sum()), 2)
-    recurrence_note = f"Parcelas previstas em {selected_period}"
 
-cards = st.columns(6)
+if selected_period == "Total Geral":
+    recurrence_expected = round(
+        float(metadata["forecast_installments"]["VALOR"].sum()), 2
+    )
+    recurrence_generated = round(
+        float(metadata["generated_recurrence_total"]), 2
+    )
+else:
+    recurrence_expected = round(
+        float(selected_due_installments["VALOR"].sum()), 2
+    )
+    generated_mask = (
+        period_contracts["QTDE_PARCELAS"].gt(0)
+        & period_contracts["QTDE_PARCELAS"].map(float.is_integer)
+        & period_contracts["VALOR_PARCELA"].gt(0)
+    )
+    recurrence_generated = round(
+        float(period_contracts.loc[generated_mask, "VALOR_PARCELA"].sum()), 2
+    )
+
+cards = st.columns(7)
 cards[0].metric("Leads recebidos", f"{period_leads:,}".replace(",", "."))
 cards[1].metric("Contratos fechados", f"{period_contract_count:,}".replace(",", "."))
 cards[2].metric(
@@ -758,8 +791,19 @@ cards[4].metric(
 )
 cards[5].metric(
     "Recorrência prevista",
-    f"R$ {recurrence_value:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-    help=recurrence_note,
+    format_money(recurrence_expected),
+    help=(
+        "No mês selecionado, parcelas com vencimento naquele mês. "
+        "No total geral, todas as parcelas geradas na planilha."
+    ),
+)
+cards[6].metric(
+    "Recorrência gerada",
+    format_money(recurrence_generated),
+    help=(
+        "Soma do valor mensal de parcelas criado pelos contratos fechados "
+        "no período selecionado."
+    ),
 )
 
 if selected_period != "Total Geral":
@@ -820,11 +864,15 @@ with right:
     fig_value = px.bar(
         period_summary,
         x="MES",
-        y=["ENTRADAS", "RECORRENCIA"],
-        title="Entradas e parcelas previstas por mês",
+        y=["ENTRADAS", "RECORRENCIA_PREVISTA", "RECORRENCIA_GERADA"],
+        title="Entradas e recorrência prevista/gerada",
         labels={"value": "Valor (R$)", "variable": "Tipo", "MES": "Mês"},
         barmode="group",
-        color_discrete_map={"ENTRADAS": BRAND_GOLD, "RECORRENCIA": BRAND_NAVY},
+        color_discrete_map={
+            "ENTRADAS": BRAND_GOLD,
+            "RECORRENCIA_PREVISTA": BRAND_NAVY,
+            "RECORRENCIA_GERADA": "#C6B783",
+        },
     )
     st.plotly_chart(fig_value, width="stretch")
 
@@ -928,7 +976,8 @@ display_summary = period_summary[
         "CONVERSAO",
         "VALOR_CONTRATOS",
         "ENTRADAS",
-        "RECORRENCIA",
+        "RECORRENCIA_PREVISTA",
+        "RECORRENCIA_GERADA",
         "META",
         "REALIZADO_PERCENTUAL",
         "DIFERENCA_META",
@@ -946,7 +995,8 @@ for column in ["CONVERSAO", "REALIZADO_PERCENTUAL"]:
 for column in [
     "VALOR_CONTRATOS",
     "ENTRADAS",
-    "RECORRENCIA",
+    "RECORRENCIA_PREVISTA",
+    "RECORRENCIA_GERADA",
     "META",
     "DIFERENCA_META",
 ]:
@@ -962,7 +1012,8 @@ if selected_period == "Total Geral":
         "CONVERSAO": f"{period_conversion:.1%}",
         "VALOR_CONTRATOS": f"R$ {period_value:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
         "ENTRADAS": f"R$ {period_entries:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-        "RECORRENCIA": f"R$ {recurrence_value:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+        "RECORRENCIA_PREVISTA": format_money(recurrence_expected),
+        "RECORRENCIA_GERADA": format_money(recurrence_generated),
         "META": f"R$ {period_target:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
         "REALIZADO_PERCENTUAL": f"{period_target_progress:.1%}",
         "DIFERENCA_META": f"R$ {period_entries - period_target:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
